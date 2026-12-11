@@ -1,0 +1,17 @@
+id: adp.http
+type: adapter
+name: 通用 HTTP 取数适配器
+aliases: [http]
+implements: adapters/adp_http.py
+actions:
+  - name: http_get
+    params_schema: "url:str, auth_ref:str?, timeout:int?"
+    mode: readonly
+    risk: low
+auth_ref: env://按 locator 逐个指定
+source_quote: 原文未留档（开发登记：通用 REST GET 只读取数，凭据走环境变量注入）
+ingested_at: 2026-12-08
+schema_version: 1
+doc: |
+  通用 REST/HTTP GET 适配器，用于 GitLab API、autoexec、JFrog 等内网系统。
+  只读；write 类动作 M4 随 task.run 引入。

@@ -1,0 +1,87 @@
+# 实体 schema 定义（kb.lint 与 kb.propose 校验共用；规则本体在 kb/rules.yaml）
+version: 1
+schema_version: 1
+updated_at: 2026-12-08
+
+common_required_fields:
+  - id
+  - type
+  - name
+  - aliases
+  - source_quote
+  - ingested_at
+  - schema_version
+
+types:
+  source:
+    file_dir: kb/sources
+    id_prefix: src
+    fields:
+      kind:      {required: true,  enum: [web, web_api, api, db, file]}
+      entry:     {required: false}          # 缺失填 unknown，进待补清单
+      adapter:   {required: false, ref_type: adapter}
+      auth_ref:  {required: false}          # 只存凭据位置，不存凭据本体
+      owner:     {required: false}
+      datasets:  {required: false, list_of_ref: dataset}
+  dataset:
+    file_dir: kb/datasets
+    id_prefix: ds
+    fields:
+      located_in:    {required: true,  ref_type: source}
+      locator:       {required: false}      # kind + url/api path/表名；缺失填 unknown
+      locator.kind:  {required: false, enum: [page_table, api, db_table, file]}
+      schema_summary: {required: false}
+      freshness:     {required: false, enum: [realtime, daily, weekly, static]}
+      captured_at:   {required: false}
+      status:        {required: false, enum: [active, stale]}
+      fetch_via:     {required: false, ref_type: adapter_action}
+  flow:
+    file_dir: kb/flows
+    id_prefix: flow
+    fields:
+      cadence: {required: false}
+      stages:  {required: false, list_of_ref: activity}
+  activity:
+    file_dir: kb/activities
+    id_prefix: act
+    fields:
+      role:      {required: false}
+      consumes:  {required: false, list_of_ref: dataset}
+      produces:  {required: false, list_of_ref: [dataset, artifact]}
+      tool_ref:  {required: false}
+      sop_ref:   {required: false, ref_type: artifact}
+      criteria:  {required: false}          # 完成判据
+  artifact:
+    file_dir: kb/artifacts
+    id_prefix: art
+    fields:
+      body_url:  {required: false}          # 本体外链，禁止存本体内容
+      format:    {required: false}
+      version:   {required: false}
+      related_flow: {required: false, ref_type: flow}
+  adapter:
+    file_dir: kb/adapters
+    id_prefix: adp
+    fields:
+      implements: {required: false}          # 代码位置
+      actions:    {required: false}          # [{name, params_schema, mode: readonly|write, risk}]
+  task:
+    file_dir: kb/tasks
+    id_prefix: task
+    fields:
+      inputs:  {required: false, list_of_ref: dataset}
+      steps:   {required: false}             # 每步绑定 adapter action 或 activity
+      assert:  {required: false}
+      outputs: {required: false, list_of_ref: artifact}
+      audit:   {required: false}
+
+relations:
+  file: kb/relations.graph.jsonl
+  edge_required_fields: [from, rel, to, origin]
+  allowed_rel: [located_in, produces, consumes, derived_from, validates, supersedes, documented_by, feeds, references]
+  # 2026-12-09 新增 references：dataset→dataset 条目级关联（A 表条目关联 B 表一个或多个条目），枚举扩容经系统管理员确认（kb/intake/2026-12-09-213024-ingest.md）
+  allowed_origin: [stated, inferred]
+  inferred_must_have: [reason, needs_confirm]
+
+field_length_limits:
+  max_field_chars: 2000                     # 与 rules.yaml G1 保持一致

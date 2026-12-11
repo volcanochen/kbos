@@ -1,0 +1,37 @@
+id: adp.feishu-base
+type: adapter
+name: 飞书多维表格适配器
+aliases: [feishu-base, bitable]
+implements: adapters/adp_feishu_base.py
+actions:
+  - name: feishu_base_list_records
+    params_schema: "base_token:str, table_id:str, page_size:int?, auth_ref:str?"
+    mode: readonly
+    risk: low
+  - name: feishu_base_search_records
+    params_schema: "base_token:str, table_id:str, conditions:list, conjunction:str?, page_size:int?"
+    mode: readonly
+    risk: low
+  - name: feishu_base_list_fields
+    params_schema: "base_token:str, table_id:str, auth_ref:str?"
+    mode: readonly
+    risk: low
+  - name: feishu_base_list_tables
+    params_schema: "base_token:str, page_size:int?, auth_ref:str?"
+    mode: readonly
+    risk: low
+  - name: feishu_base_rename_table
+    params_schema: "base_token:str, table_id:str, old_name:str, new_name:str"
+    mode: write
+    risk: medium
+  - name: feishu_base_update_record
+    params_schema: "base_token:str, table_id:str, record_id:str, fields:dict"
+    mode: write
+    risk: medium
+auth_ref: env://FEISHU_APP_ID,env://FEISHU_APP_SECRET   # 凭据走环境变量，自动换取/刷新 tenant_access_token
+source_quote: 原文未留档（开发登记：飞书 Base 开放 API 只读取数，凭据走环境变量注入）
+ingested_at: 2026-12-08
+schema_version: 1
+doc: |
+  飞书 Base 取数适配器。records 现取现用不落盘（P1）；list_fields 供 healthcheck
+  做 schema 漂移比对。凭据本体不进 KB，auth_ref 指向环境变量名。

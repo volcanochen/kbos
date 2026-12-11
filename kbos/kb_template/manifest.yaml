@@ -1,0 +1,78 @@
+# Test Brain 知识库入口说明书（A3）
+# 任意 Agent 读取本文件即可零上下文上手；不依赖对话历史。
+schema_version: 1
+updated_at: 2026-12-08
+
+# 规则唯一定义：kb/rules.yaml（P1–P6 原则、G1–G6 gate、权限矩阵）。本文件不重复规则正文，只给导航。
+rules_ref: kb/rules.yaml
+tests_ref: kb/tests/agent-cert.yaml
+
+entity_types:
+  source:    一个业务系统/站点。关键字段：kind(web|web_api|api|db|file)、entry、adapter、auth_ref（只存凭据位置，不存凭据本体）
+  dataset:   源内一份可定位的数据。关键字段：located_in、locator(kind+url/api/表名)、schema_summary、freshness、captured_at、fetch_via
+  flow:      一条端到端测试工作流。关键字段：cadence、stages（引用 activity id 列表）
+  activity:  流程中的一个动作。必须回答四件事：输入(consumes 引用)、动作(在哪个系统做什么+SOP外链)、输出(produces 引用)、判据(完成标准)
+  artifact:  文档类成果索引。只存本体位置(外链)+摘要+版本，不存本体
+  adapter:   对接某类源的可执行插件声明。关键字段：implements(代码位置)、actions(能力清单，标 readonly|write)、risk
+  task:      可被 Agent 执行的测试任务模板。关键字段：inputs、steps(绑定 adapter action)、assert、outputs、audit
+
+relation_edge_types:
+  located_in:    数据集属于某源
+  produces:      活动产出数据集/产物
+  consumes:      活动/任务消费数据集
+  derived_from:  数据血缘（A 由 B 加工而来）
+  validates:     用例/断言验证哪个功能
+  supersedes:    版本演进
+  documented_by: 指向 SOP/说明文档本体
+  feeds:         数据流向下游报表/指标（含 inferred 候选）
+
+id_naming: <type>.<域>.<名称>    # 如 src.platform.dms、ds.web.defect-list、flow.regression
+allowed_id_prefixes:
+  source: src
+  dataset: ds
+  flow: flow
+  activity: act
+  artifact: art
+  adapter: adp
+  task: task
+
+required_fields:                 # 所有条目必备
+  - id
+  - type
+  - name
+  - aliases                      # 别名列表（A6），可为空列表但字段必须存在
+  - source_quote                 # 原文逐字引用，I1；不可变字段，任何 Agent 不得修改
+  - ingested_at
+  - schema_version
+
+forbidden:                       # 禁止事项（Agent 必读）
+  - 禁止把业务数据本体/数据行写入任何 kb/ 文件（P1）
+  - 禁止修改任何条目的 source_quote（原文逐字留档）
+  - 禁止把 inferred 边升级为 stated（需人工确认）
+  - 禁止直接写 sources/、datasets/、flows/、activities/、artifacts/、tasks/、relations.graph.jsonl —— 必须走 kb.propose 提案
+  - 禁止编造缺失字段：用户没说的一律填 unknown 并进待补清单（I2）
+  - 禁止手写 views/ 下的文档视图（文档是生成的，P5）
+
+write_paths:                     # Agent 可直写
+  - kb/intake/                   # 原文留档，只增不改
+  - kb/runs/                     # 执行审计，只增不改
+
+directories:
+  sources/: 数据源登记（每源一个 YAML）
+  datasets/: 数据集登记
+  flows/: 流程地图
+  activities/: 活动/SOP 索引
+  artifacts/: 产物索引
+  tasks/: 可执行任务模板
+  adapters/: 适配器注册表（声明；实现在 adapters/ 代码目录）
+  relations.graph.jsonl: 全部关系边（JSONL，每行一条：from/rel/to/origin/reason/needs_confirm）
+  runs/: 执行审计与工具调用日志（append-only）
+  intake/: 自然语言录入原文留档（只增不改）
+  tests/: 认证题库
+
+tool_surface:                    # MCP 工具一览（按阶段实现）
+  query: [kb.search, kb.get, kb.trace, kb.howto, kb.summary, kb.lint]
+  propose: [kb.propose]
+  ingest: [kb.ingest, kb.commit, kb.gaps]
+  execute: [task.list, task.get, task.preview, task.run, data.fetch]
+  audit: [kb.audit]

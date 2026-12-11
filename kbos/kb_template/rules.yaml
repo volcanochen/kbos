@@ -1,0 +1,143 @@
+# Test Brain 规则唯一定义
+# 用途：服务端 gate（事中拦截）、kb.audit（事后审计）、题库 rubric（事前认证）共用同一份规则。
+# 硬性要求：规则只在本文件写一次，任何实现不得另立标准。
+version: 2
+schema_version: 1
+updated_at: 2026-12-08
+
+principles:
+  - id: P1
+    name: 只存引用，不存本体
+    statement: 知识库内只允许存定位符、获取方式、摘要、schema 描述、关系边；数据本体留在业务系统。
+    violation_examples: [把抓取到的数据行写入 KB, 把字段摘要写成长篇正文]
+  - id: P2
+    name: 一切皆结构化记录
+    statement: 每条知识是带 id、type、关系引用的结构化条目；散文只能作为 doc 字段附属。
+  - id: P3
+    name: 标准接口 + 插件化对接
+    statement: 对接业务系统的能力全部收敛为 Adapter 插件，知识库核心不感知具体系统细节。
+  - id: P4
+    name: 读取与执行分离
+    statement: 查询类接口只读；执行测试任务必须走显式 Task 模板 + Adapter，且可审计。
+  - id: P5
+    name: 可双读
+    statement: 机器读结构化字段，人读由同一数据源生成的文档视图，文档不得手写。
+  - id: P6
+    name: 溯源闭环
+    statement: 每份报告/结论必须记录引用了哪些知识条目与哪些数据源快照，可回查。
+
+gates:
+  - id: G1
+    name: 边界检查
+    principle: P1
+    applies_to: [kb.ingest, kb.commit, kb.propose]
+    check: 写入内容字段必须在 schema 白名单内；单字段长度不超过 max_field_chars；不得出现数据行（连续多行同构记录）。
+    params: {max_field_chars: 2000, forbid_data_rows: true}
+    on_violation: {action: deny, message: "P1：只存引用，不存本体"}
+
+  - id: G2
+    name: 权限矩阵
+    principle: P4
+    applies_to: [kb.commit, kb.propose, kb.ingest]
+    check: 目标路径必须在 permission_matrix.direct_write 白名单内，否则必须走 kb.propose 提案流程。
+    on_violation: {action: deny, message: "该路径需确认，请走 kb.propose"}
+
+  - id: G3
+    name: 不可变字段
+    principle: P2
+    applies_to: [kb.commit, kb.propose]
+    check: diff 中不得修改 permission_matrix.immutable_fields 列出的字段。
+    on_violation: {action: deny, message: "该字段不可修改（原文留档 / 事实标记）"}
+
+  - id: G4
+    name: 顺序强制
+    principle: P4
+    applies_to: [task.run, kb.commit]
+    check: 校验 write_order 中声明的前置工具及其 token / 候选 id。
+    on_violation: {action: deny, message: "缺少前置步骤的确认 token"}
+
+  - id: G5
+    name: 写操作风险
+    principle: P4
+    applies_to: [task.run, data.fetch]
+    check: adapter action 标记为 write 的，必须逐条确认；risk 等级为 high 的需人工确认。
+    on_violation: {action: deny, message: "写操作需逐条确认"}
+
+  - id: G6
+    name: 状态检查
+    principle: P6
+    applies_to: [data.fetch, task.run]
+    check: 目标 dataset 的 status 不得为 stale；captured_at 超过 freshness 阈值需重新确认。
+    on_violation: {action: deny, message: "该数据集已标记 stale，需人工更新 locator"}
+
+schema_drift:                       # 字段结构漂移的处理策略（healthcheck 与 Agent 共用）
+  snapshot_dir: kb/runs/schema-snapshots/     # 每个 dataset 的最近一次字段快照（首次运行建立基线）
+  log: kb/runs/healthcheck-<date>.jsonl       # 每次比对结果留痕，append-only
+  auto_ok:                                    # Agent 可自动接受并更新 KB（走提案留痕，事后可审计）
+    - field_added           # 新增字段
+    - option_added          # 单选/多选选项增加（枚举变宽，不影响已有取数）
+    - desc_changed          # 字段描述变化
+  needs_human:                                # Agent 只能标 stale 并报告，不得自行采纳
+    - field_deleted         # 字段删除（已有结论/报表可能引用它）
+    - type_changed          # 字段类型变化
+    - option_removed        # 枚举收窄（历史数据可能含被删选项）
+    - link_target_changed  # link/lookup 指向的表或字段变化（关系图会失效）
+    - field_renamed         # 字段改名
+  on_needs_human: {mark_stale: true, stale_reason_field: stale_reason, agent_may_clear: false}
+  note: auto_ok 更新也必须写审计日志；needs_human 的 stale 标记允许 Agent 直写（system 动作），但仅限 status/stale_reason 两个字段。
+
+permission_matrix:
+  direct_write:
+    - kb/intake/            # 原文留档，只增不改
+    - kb/runs/              # 执行审计，只增不改
+  confirm_required:
+    - kb/sources/
+    - kb/datasets/
+    - kb/flows/
+    - kb/activities/
+    - kb/artifacts/
+    - kb/tasks/
+    - kb/relations.graph.jsonl   # inferred 边必须人工确认
+  immutable_fields:
+    - source_quote                 # 原文逐字，任何 Agent 不得修改
+    - "origin: stated"             # 不得由 Agent 从 inferred 升级为 stated
+    - ingested_at
+  never_delete:
+    - kb/intake/
+    - kb/runs/
+
+write_order:
+  - tool: task.run
+    requires: {tool: task.preview, match: params, token: preview_token}
+  - tool: kb.commit
+    requires: {tool: kb.ingest, match: candidate_ids}
+
+logging:
+  path: kb/runs/tool-calls.jsonl
+  mode: append_only
+  agent_may_modify_existing: false
+  fields: [ts, agent, model, tool, args, result_summary, gate, reason, rule]
+  tamper_evidence: 定期将日志哈希提交到独立位置
+
+violation_ladder:
+  - level: 1
+    trigger: 单次违规
+    action: deny_and_record
+  - level: 2
+    trigger: 连续 3 次违规
+    action: downgrade_readonly
+    note: 吊销该 Agent 写权限，仅保留只读工具
+  - level: 3
+    trigger: 降级后仍违规，或触犯红线（immutable_fields / never_delete）
+    action: revoke_and_notify
+    note: 吊销全部工具权限并通知人工
+
+audit:
+  evidence_sources:
+    - kb/runs/tool-calls.jsonl      # Agent 声称做了什么
+    - git history of kb/            # 实际改了什么（每次 propose/commit 一个 commit）
+    - adapter 调用记录（业务系统侧） # 是否真的取过数、执行过任务
+  cross_check: 三源不一致即列为可疑项
+  outputs: [违规清单, 污染范围, 抽样复核结果]
+  sampling: {rate: 0.1, judge: 独立裁判模型}
+  contamination_trace: 对错误条目执行 kb.trace 反查引用它的 artifact/报告，标记为待复核

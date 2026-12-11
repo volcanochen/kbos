@@ -1,0 +1,17 @@
+id: adp.browser
+type: adapter
+name: 网页取数适配器
+aliases: [browser]
+implements: adapters/adp_browser.py
+actions:
+  - name: browser_fetch_table
+    params_schema: "url:str, selector_hint:str?, dataset_id:str?"
+    mode: readonly
+    risk: low
+auth_ref: env://按站点逐个指定
+source_quote: 原文未留档（开发登记：无 API 系统按 selector_hint 抓表格，Playwright 承载）
+ingested_at: 2026-12-08
+schema_version: 1
+doc: |
+  只有网页没有 API 的系统取数。当前环境（Playwright/内网可达性）未就绪，
+  动作返回 not_ready，healthcheck 报 broken，依赖它的 dataset 应标 stale。
