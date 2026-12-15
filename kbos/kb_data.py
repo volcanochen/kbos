@@ -96,7 +96,13 @@ def data_fetch(dataset_id: str, params: dict | None = None,
         for _ in range(MAX_PAGES):
             page_params = dict(call_params)
             page_params["page_token"] = result["page_token"]
-            result = adapters.call(adapter_id, action, page_params, kb_dir=kb_dir)
+            # 飞书限流时续页可能静默空返回（0 条 + has_more=True），逐页重试兜底——
+            # 否则表尾记录无声丢失（2026-12-14 周报 PH_TA_000812/000815 误报事故）
+            for attempt in range(4):
+                result = adapters.call(adapter_id, action, page_params, kb_dir=kb_dir)
+                if result.get("records") or not result.get("has_more"):
+                    break
+                time.sleep(2 * (attempt + 1))
             if not result.get("ok"):
                 break
             all_records.extend(result.get("records") or [])
