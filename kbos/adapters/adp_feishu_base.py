@@ -108,13 +108,16 @@ def _tenant_token(ctx: dict) -> dict:
 
 def feishu_base_list_records(params: dict, ctx: dict) -> dict:
     """params: {base_token, table_id, page_size?, page_token?}
-    返回 records 列表（现取现用，不落盘）。"""
+    返回 records 列表（现取现用，不落盘）。
+    page_size 默认取飞书单页上限 500：配合 kb_data 自动分页护栏（20 次）
+    可覆盖 1 万条，避免小页默认值触发护栏误截断（2026-12-15 测试活动表
+    420 条封顶事故：默认 20 条/页 × 20 次翻页 = 420，表尾记录被静默截断）。"""
     t = _tenant_token(ctx)
     if not t["ok"]:
         return t
     url = (f"{HOST}/open-apis/bitable/v1/apps/{params['base_token']}"
            f"/tables/{params['table_id']}/records"
-           f"?page_size={params.get('page_size', 20)}")
+           f"?page_size={params.get('page_size', 500)}")
     if params.get("page_token"):
         url += f"&page_token={params['page_token']}"
     r = _request(url, t["token"])
@@ -156,6 +159,7 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
                 elif f.get("type") == 1005 or f.get("ui_type") == "AutoNumber":
                     auton_fields.add(f["field_name"])
     client_fields = date_fields | auton_fields
+    deduped = False
     date_conds = [c for c in conds if c.get("field_name") in date_fields]
     auton_conds = [c for c in conds if c.get("field_name") in auton_fields]
     api_conds = [c for c in conds if c.get("field_name") not in client_fields]
@@ -183,22 +187,42 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
             return {"_error": f"连接失败：{e}"}
 
     if not api_conds:
-        # 全部条件都拆到客户端（date/AutoNumber）时，API 侧无条件过滤。
-        # 实测 search 无 filter 时 page_token 失效（每页重复返回同前 500 条，
-        # 2026-12-14），故改走稳定的列表 API 取全量，再客户端过滤。
-        records, has_more = [], True
-        page_token = None
+        # 全部条件都拆到客户端（date/AutoNumber）或无条件时，API 侧无 filter。
+        # 注意不能退回 list_records：列表 API 会把富文本字段压成纯文本，丢内嵌
+        # 链接（关联台区缺陷表 等字段依赖 search 分段，2026-12-15 实锤）。
+        # search 无 filter 时 page_token 可能失效（每页重复返回同前 500 条，
+        # 2026-12-14），用 record_id 去重护栏：检测到重复页即截断并标记。
+        records, has_more, page_token = [], True, None
+        seen_ids = set()
+        deduped = False
         while has_more and len(records) < 2000:
-            p = {"base_token": params["base_token"], "table_id": params["table_id"],
-                 "page_size": 500}
-            if page_token:
-                p["page_token"] = page_token
-            lr = feishu_base_list_records(p, ctx)
-            if not lr.get("ok"):
-                return lr
-            records += lr.get("records") or []
-            page_token = lr.get("page_token")
-            has_more = bool(lr.get("has_more")) and page_token
+            data = _search(None, page_token)
+            if "_error" in data:
+                return {"ok": False, "detail": data["_error"]}
+            page_items = data.get("items") or []
+            new_items = [it for it in page_items if it.get("record_id") not in seen_ids]
+            if page_items and not new_items:
+                deduped = True  # page_token 失效：重复返回，截断
+                break
+            for it in new_items:
+                seen_ids.add(it.get("record_id"))
+            records += new_items
+            has_more, page_token = data.get("has_more"), data.get("page_token")
+        if deduped and len(records) < 2000:
+            # search 分页失效截断后，用 list_records 补齐尾部（列表 API 分页稳定，
+            # 但富文本内嵌链接会丢——仅影响补齐部分，已在 meta 标注）
+            p, lr_has_more = {"base_token": params["base_token"],
+                              "table_id": params["table_id"], "page_size": 500}, True
+            while lr_has_more and len(records) < 2000:
+                lr = feishu_base_list_records(p, ctx)
+                if not lr.get("ok"):
+                    break
+                for it in lr.get("records") or []:
+                    if it.get("record_id") not in seen_ids:
+                        seen_ids.add(it.get("record_id"))
+                        records.append(it)
+                p["page_token"] = lr.get("page_token")
+                lr_has_more = bool(lr.get("has_more")) and p["page_token"]
     else:
         data = _search(api_conds)
         if "_error" in data:
@@ -224,7 +248,8 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
             "has_more": len(records) > page_size,
             "meta": {"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                      "date_filtered_client_side": bool(date_conds),
-                     "client_side_fields": sorted(client_fields) if client_fields else []}}
+                     "client_side_fields": sorted(client_fields) if client_fields else [],
+                     "pagination_deduped": bool(deduped)}}
 
 
 def _auton_text(v) -> str:

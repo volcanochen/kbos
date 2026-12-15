@@ -111,6 +111,10 @@ def data_fetch(dataset_id: str, params: dict | None = None,
                 break
         else:
             result["truncated"] = True
+            result["warning"] = (
+                f"pagination cap reached: 翻页护栏 {MAX_PAGES} 次已用尽，"
+                f"仅返回前 {len(all_records)} 条记录，表尾数据被截断；"
+                f"如确需全量请检查数据集规模或提高 page_size")
         result["records"] = all_records
         result["has_more"] = False
         result["page_token"] = None
@@ -119,7 +123,8 @@ def data_fetch(dataset_id: str, params: dict | None = None,
 
     _audit(agent, dataset_id, fetch_via, call_params, result, started, kb_dir)
     return {"dataset": dataset_id, "fetch_via": fetch_via, "ok": result.get("ok", False),
-            "result": result, "stale_warning": stale_warning}
+            "result": result, "stale_warning": stale_warning,
+            "pagination_warning": result.get("warning")}
 
 
 def _check_freshness(ds: dict) -> str | None:
