@@ -133,28 +133,38 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
              conditions: [{field_name, operator, value}],  # operator: is/isNot/contains/
                                                            # isEmpty/isNotEmpty/isGreater/isLess...
              conjunction?: "and"|"or", page_size?, auth_ref?}
-    注意：飞书 search API 对 date 字段（type 5）过滤会静默返回 0，
-    本实现将 date 条件拆出，API 只带非日期条件并分页取回，日期在客户端过滤。"""
+    注意：飞书 search API 对以下字段过滤会静默返回 0：
+    - date 字段（type 5）：条件拆出，客户端过滤
+    - AutoNumber 编号字段（type 1005）：条件拆出，客户端过滤
+      （2026-12-14 实锤：`测试UID is PH_TA_000815`、`任务id is ...` 均静默返 0）
+    本实现将上述条件拆出，API 只带其余条件并分页取回，在客户端过滤。"""
     t = _tenant_token(ctx)
     if not t["ok"]:
         return t
     conds = params.get("conditions") or []
     page_size = int(params.get("page_size", 20))
 
-    # 识别 date 字段（type 5），拆分条件
-    date_fields = set()
+    # 识别 date（type 5）/AutoNumber（type 1005）字段，拆分条件
+    date_fields, auton_fields = set(), set()
     if conds:
         fr = feishu_base_list_fields({"base_token": params["base_token"],
                                      "table_id": params["table_id"]}, ctx)
         if fr.get("ok"):
-            date_fields = {f["field_name"] for f in fr.get("fields", []) if f.get("type") == 5}
+            for f in fr.get("fields", []):
+                if f.get("type") == 5:
+                    date_fields.add(f["field_name"])
+                elif f.get("type") == 1005 or f.get("ui_type") == "AutoNumber":
+                    auton_fields.add(f["field_name"])
+    client_fields = date_fields | auton_fields
     date_conds = [c for c in conds if c.get("field_name") in date_fields]
-    api_conds = [c for c in conds if c.get("field_name") not in date_fields]
+    auton_conds = [c for c in conds if c.get("field_name") in auton_fields]
+    api_conds = [c for c in conds if c.get("field_name") not in client_fields]
 
     def _search(conds_, page_token=None, size=500):
-        body = {"page_size": size,
-                "filter": {"conjunction": params.get("conjunction", "and"),
-                           "conditions": conds_}}
+        body = {"page_size": size}
+        if conds_:  # 空条件带 filter 会被飞书静默返回 0 条
+            body["filter"] = {"conjunction": params.get("conjunction", "and"),
+                              "conditions": conds_}
         if page_token:
             body["page_token"] = page_token
         url = (f"{HOST}/open-apis/bitable/v1/apps/{params['base_token']}"
@@ -172,27 +182,85 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             return {"_error": f"连接失败：{e}"}
 
-    data = _search(api_conds)
-    if "_error" in data:
-        return {"ok": False, "detail": data["_error"]}
-    records, has_more, page_token = data.get("items") or [], data.get("has_more"), data.get("page_token")
-    # 分页取全（上限 2000 条），供客户端日期过滤
-    while has_more and page_token and len(records) < 2000:
-        data = _search(api_conds, page_token)
+    if not api_conds:
+        # 全部条件都拆到客户端（date/AutoNumber）时，API 侧无条件过滤。
+        # 实测 search 无 filter 时 page_token 失效（每页重复返回同前 500 条，
+        # 2026-12-14），故改走稳定的列表 API 取全量，再客户端过滤。
+        records, has_more = [], True
+        page_token = None
+        while has_more and len(records) < 2000:
+            p = {"base_token": params["base_token"], "table_id": params["table_id"],
+                 "page_size": 500}
+            if page_token:
+                p["page_token"] = page_token
+            lr = feishu_base_list_records(p, ctx)
+            if not lr.get("ok"):
+                return lr
+            records += lr.get("records") or []
+            page_token = lr.get("page_token")
+            has_more = bool(lr.get("has_more")) and page_token
+    else:
+        data = _search(api_conds)
         if "_error" in data:
-            break
-        records += data.get("items") or []
-        has_more, page_token = data.get("has_more"), data.get("page_token")
+            return {"ok": False, "detail": data["_error"]}
+        records, has_more, page_token = data.get("items") or [], data.get("has_more"), data.get("page_token")
+        # 分页取全（上限 2000 条），供客户端日期过滤
+        while has_more and page_token and len(records) < 2000:
+            data = _search(api_conds, page_token)
+            if "_error" in data:
+                break
+            records += data.get("items") or []
+            has_more, page_token = data.get("has_more"), data.get("page_token")
 
     if date_conds:
         records = [r for r in records
                    if _match_dates(r.get("fields") or {}, date_conds)]
+    if auton_conds:
+        records = [r for r in records
+                   if _match_auton(r.get("fields") or {}, auton_conds)]
 
     return {"ok": True, "records": records[:page_size] if page_size < len(records) else records,
             "matched_total": len(records),
             "has_more": len(records) > page_size,
             "meta": {"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                     "date_filtered_client_side": bool(date_conds)}}
+                     "date_filtered_client_side": bool(date_conds),
+                     "client_side_fields": sorted(client_fields) if client_fields else []}}
+
+
+def _auton_text(v) -> str:
+    """把字段值渲染成比对用字符串（含富文本/字典结构）。"""
+    if isinstance(v, list):
+        return " ".join(_auton_text(x) for x in v)
+    if isinstance(v, dict):
+        return str(v.get("text") or v.get("value") or v.get("name") or "")
+    return str(v or "")
+
+
+def _match_auton(fields: dict, auton_conds: list) -> bool:
+    """客户端 AutoNumber 条件匹配：is→全等、isNot→取反、contains→子串。"""
+    ok = True
+    for c in auton_conds:
+        raw = fields.get(c["field_name"])
+        if raw is None:
+            ok = False
+            break
+        text = _auton_text(raw).strip()
+        cv = c.get("value")
+        vals = [str(x).strip() for x in cv] if isinstance(cv, list) else [str(cv or "").strip()]
+        op = c.get("operator")
+        if op == "is":
+            ok = text in vals
+        elif op == "isNot":
+            ok = text not in vals
+        elif op == "contains":
+            ok = any(v in text for v in vals if v)
+        elif op == "notContains":
+            ok = all(v not in text for v in vals if v)
+        else:  # 其余算符不支持客户端匹配，放行
+            ok = True
+        if not ok:
+            break
+    return ok
 
 
 def _to_ms(v) -> float | None:

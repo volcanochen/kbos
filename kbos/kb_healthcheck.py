@@ -46,10 +46,70 @@ def live_fields(base_token, table_id, as_user=True):
     return {f["id"]: f for f in data["data"]["fields"]}
 
 
-def classify(old, new, rules):
-    """比对新旧字段集，返回 (auto_ok_diffs, needs_human_diffs)。"""
+def _make_link_resolver(base_token, as_user):
+    """构造 link/lookup 属性的名称↔ID 归一化比较器。
+
+    背景：飞书 base v3 在 2026-12-10~11 间把 lookup/link 元数据从名称引用
+    （from:"任务表"）切到 ID 引用（from:"tblRGxsznqwQE2mb"），字段本体未变，
+    严格逐键比对导致 7 张表全量误报 stale。此解析器把两侧的名称引用统一
+    解析为 ID 后比对；解析失败保持原值（保守，仍会报 diff）。"""
+    out = subprocess.run(["lark-cli", "base", "+table-list", "--base-token", base_token,
+                          "--as", "user" if as_user else "bot"],
+                         capture_output=True, text=True, encoding="utf-8", timeout=120)
+    data = json.loads(out.stdout)
+    tables = ({t["name"]: t["id"] for t in (data.get("data") or {}).get("tables") or []}
+              if data.get("ok") else {})
+    field_cache = {}  # table_id -> {field_name: field_id}
+
+    def table_fields(tid):
+        if tid not in field_cache:
+            try:
+                field_cache[tid] = {f.get("name"): fid
+                                    for fid, f in live_fields(base_token, tid, as_user).items()}
+            except Exception:
+                field_cache[tid] = {}
+        return field_cache[tid]
+
+    def canon(v, src_fields, cur_fields, depth=0, prefer_cur=False):
+        if depth > 6 or v is None:
+            return v
+        if isinstance(v, str):
+            # field_ref 里的名称是当前表/源表的字段名（可能与表名撞名，如 link
+            # 字段就叫"任务表"），优先按字段解析；顶层属性（from/link_table）
+            # 是表引用，先查表名映射
+            for m in ((cur_fields, src_fields, tables) if prefer_cur
+                      else (tables, src_fields, cur_fields)):
+                if v in m:
+                    return m[v]
+            return v
+        if isinstance(v, list):
+            return [canon(x, src_fields, cur_fields, depth + 1, prefer_cur) for x in v]
+        if isinstance(v, dict):
+            pc = prefer_cur or v.get("type") == "field_ref"
+            return {k2: canon(v2, src_fields, cur_fields, depth + 1, pc) for k2, v2 in v.items()}
+        return v
+
+    def resolve(key, val, of, nf, cur_fields):
+        # select/where 的字段名归属于 from/link_table 指向的源表
+        src_ref = (of or {}).get("from") or (of or {}).get("link_table")
+        src_tid = tables.get(src_ref, src_ref)
+        src_fields = table_fields(src_tid) if src_tid and str(src_tid).startswith("tbl") else {}
+        return canon(val, src_fields, cur_fields or {})
+
+    return resolve
+
+
+def classify(old, new, rules, resolver=None):
+    """比对新旧字段集，返回 (auto_ok_diffs, needs_human_diffs)。
+
+    resolver 可选：对 link/lookup 属性（from/select/where/link_table）做名称↔ID
+    归一化后再比对——飞书 base v3 曾把这类属性从名称序列化切到 ID 序列化
+    （2026-12-11），字段本体未变却全量误报 link_target_changed。"""
     auto, human = [], []
     auto_keys, human_keys = set(rules["auto_ok"]), set(rules["needs_human"])
+    cur_fields = None
+    if resolver:
+        cur_fields = {f.get("name"): fid for fid, f in new.items()}
     for fid, nf in new.items():
         of = old.get(fid)
         if of is None:
@@ -71,9 +131,11 @@ def classify(old, new, rules):
                           "field": nf.get("name"), "removed": sorted(old_opts - new_opts)})
         if of.get("description") != nf.get("description"):
             auto.append({"kind": "desc_changed", "field_id": fid, "field": nf.get("name")})
-        # link/lookup 指向变化
+        # link/lookup 指向变化（先归一化名称↔ID 表示，再比对）
         for k in ("link_table", "bidirectional_link_field_id", "from", "select", "where"):
-            if of.get(k) != nf.get(k):
+            ov, nv = of.get(k), nf.get(k)
+            if ov != nv and not (resolver and resolver(k, ov, of, nf, cur_fields) ==
+                                 resolver(k, nv, of, nf, cur_fields)):
                 human.append({"kind": "link_target_changed", "field_id": fid,
                               "field": nf.get("name"), "attr": k})
     for fid, of in old.items():
@@ -131,7 +193,8 @@ def main():
             continue
 
         old = json.loads(snap_file.read_text(encoding="utf-8"))["fields"]
-        auto_diffs, human_diffs = classify(old, fields, rules)
+        resolver = _make_link_resolver(loc["base_token"], not args.as_bot)
+        auto_diffs, human_diffs = classify(old, fields, rules, resolver)
 
         log_entry = {"ts": now_iso(), "dataset": ds_id,
                      "auto_ok": auto_diffs, "needs_human": human_diffs}
