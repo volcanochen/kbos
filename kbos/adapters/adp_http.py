@@ -3,6 +3,8 @@
 
 认证：auth_ref=env://VAR_NAME 时，从环境变量取 token，
 以 `Authorization: Bearer <token>` 头携带（凭据不落盘）。
+auth_ref=envbasic://VAR_NAME 时，环境变量值格式为 "user:password/token"，
+以 `Authorization: Basic base64(user:pass)` 头携带（Jenkins API Token 即此方式）。
 """
 import json
 import urllib.error
@@ -17,6 +19,14 @@ def _headers(ctx: dict, auth_ref: str | None) -> dict:
         tok = ctx.get("env", os.environ).get(var)
         if tok:
             h["Authorization"] = f"Bearer {tok}"
+    elif auth_ref and str(auth_ref).startswith("envbasic://"):
+        import base64
+        import os
+        var = str(auth_ref).split("envbasic://", 1)[1]
+        pair = ctx.get("env", os.environ).get(var)
+        if pair:
+            b64 = base64.b64encode(pair.encode("utf-8")).decode("ascii")
+            h["Authorization"] = f"Basic {b64}"
     return h
 
 

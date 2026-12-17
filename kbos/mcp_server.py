@@ -19,7 +19,8 @@ from pathlib import Path
 import yaml
 from mcp.server.fastmcp import FastMCP
 
-from kbos import kb_core, kb_data, kb_lint, kb_task, resolve_kb_dir
+from kbos import kb_core, kb_data, kb_task, resolve_kb_dir
+import kbos.kb_lint as kb_lint_mod  # 模块导入（from-import 会拿到 kb_core.kb_lint 函数，导致 kb_lint 工具报 'function' object has no attribute 'lint_kb'）
 from kbos import adapters
 
 KB_DIR = resolve_kb_dir()
@@ -72,7 +73,7 @@ def kb_howto(topic: str) -> str:
 @mcp.tool()
 def kb_lint() -> str:
     """知识库自检：id 唯一、引用可解析、孤儿、关系环、stale 覆盖、缺 source_quote。"""
-    code, report = kb_lint.lint_kb(KB_DIR)
+    code, report = kb_lint_mod.lint_kb(KB_DIR)
     return json.dumps({"exit_code": code, "report": report.strip()}, ensure_ascii=False)
 
 

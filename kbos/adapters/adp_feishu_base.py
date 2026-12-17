@@ -130,17 +130,38 @@ def feishu_base_list_records(params: dict, ctx: dict) -> dict:
             "meta": {"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}}
 
 
+_AUTON_SERVER_OPS = {"is", "isNot", "isGreater", "isLess",
+                     "isGreaterEqual", "isLessEqual"}
+_AUTON_FILTERABLE_CODE = 1254018  # InvalidFilter：field/value 未被服务端接受
+
+
+def _auton_digits(v) -> str | None:
+    """从 AutoNumber 条件值提取自增数字部分（去掉前缀等固定字符）。
+    飞书服务端过滤要求 value 为数字串：is ["2001"]/["002001"] 均命中；
+    is ["PH_TC_002001"] 完整展示值 → HTTP200+body 1254018 InvalidFilter。
+    提取尾部连续数字段："PH_TC_002001"→"002001"、"12"→"12"；无数字返回 None。"""
+    import re
+    m = re.search(r"(\d+)\s*$", str(v))
+    return m.group(1) if m else None
+
+
 def feishu_base_search_records(params: dict, ctx: dict) -> dict:
     """带过滤条件的记录查询（Feishu records/search POST API，只读）。
     params: {base_token, table_id,
              conditions: [{field_name, operator, value}],  # operator: is/isNot/contains/
                                                            # isEmpty/isNotEmpty/isGreater/isLess...
              conjunction?: "and"|"or", page_size?, auth_ref?}
-    注意：飞书 search API 对以下字段过滤会静默返回 0：
-    - date 字段（type 5）：条件拆出，客户端过滤
-    - AutoNumber 编号字段（type 1005）：条件拆出，客户端过滤
-      （2026-12-14 实锤：`测试UID is PH_TA_000815`、`任务id is ...` 均静默返 0）
-    本实现将上述条件拆出，API 只带其余条件并分页取回，在客户端过滤。"""
+    AutoNumber（type 1005）2026-12-17 修正：服务端过滤**实际支持**，但 value 必须是
+    去掉前缀等固定字符后的数字串——is ["PH_TC_002001"] 完整展示值会返回 HTTP200 +
+    body 1254018 InvalidFilter，极易被调用方吞成"0 条"（2026-12-14"静默返 0"实锤
+    的真正机制，并非接口不支持）。
+    本实现：
+    1. AutoNumber 条件（is/isNot/isGreater/isLess/isGreaterEqual/isLessEqual）直接
+       下推，value 自动归一化为尾部数字段；contains 类未实测，保守留客户端；
+    2. body 级错误码（HTTP 200 + code!=0）一律显式上抛，不再吞成空结果；
+    3. AutoNumber 下推遇 1254018 自动降级为客户端过滤并标记
+       meta.autonumber_fallback_client_side；
+    4. date（type 5）仍拆出客户端过滤（服务端口径未复验）。"""
     t = _tenant_token(ctx)
     if not t["ok"]:
         return t
@@ -158,11 +179,29 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
                     date_fields.add(f["field_name"])
                 elif f.get("type") == 1005 or f.get("ui_type") == "AutoNumber":
                     auton_fields.add(f["field_name"])
-    client_fields = date_fields | auton_fields
-    deduped = False
-    date_conds = [c for c in conds if c.get("field_name") in date_fields]
-    auton_conds = [c for c in conds if c.get("field_name") in auton_fields]
-    api_conds = [c for c in conds if c.get("field_name") not in client_fields]
+
+    def _cond_value(c):
+        v = c.get("value")
+        return v[0] if isinstance(v, list) and v else v
+
+    date_conds, auton_client_conds, auton_normalized, api_conds = [], [], [], []
+    for c in conds:
+        fn = c.get("field_name")
+        if fn in date_fields:
+            date_conds.append(c)
+        elif (fn in auton_fields and c.get("operator") in _AUTON_SERVER_OPS
+              and _auton_digits(_cond_value(c)) is not None):
+            c2 = dict(c)
+            c2["value"] = [_auton_digits(_cond_value(c))]
+            api_conds.append(c2)
+            auton_normalized.append({"field_name": fn,
+                                     "operator": c.get("operator"),
+                                     "sent_value": _auton_digits(_cond_value(c))})
+        elif fn in auton_fields:
+            auton_client_conds.append(c)  # contains 类算符/无数字可提取 → 客户端
+        else:
+            api_conds.append(c)
+    auton_server_pushed = bool(auton_normalized)
 
     def _search(conds_, page_token=None, size=500):
         body = {"page_size": size}
@@ -179,77 +218,112 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
                                               "Content-Type": "application/json; charset=utf-8"})
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
-                data = (json.loads(resp.read().decode("utf-8", errors="replace")).get("data") or {})
-            return data
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            # body 级错误码显式上抛（HTTP 可能仍是 200）——绝不吞成空结果
+            if parsed.get("code") not in (0, None):
+                return {"_api_error": {"code": parsed.get("code"),
+                                       "msg": parsed.get("msg"),
+                                       "error": parsed.get("error")}}
+            return parsed.get("data") or {}
         except urllib.error.HTTPError as e:
-            return {"_error": f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:200]}"}
+            return {"_api_error": {"code": f"HTTP{e.code}",
+                                   "msg": e.read().decode("utf-8", errors="replace")[:200]}}
         except (urllib.error.URLError, TimeoutError, OSError) as e:
-            return {"_error": f"连接失败：{e}"}
+            return {"_api_error": {"code": "network", "msg": str(e)}}
 
-    if not api_conds:
-        # 全部条件都拆到客户端（date/AutoNumber）或无条件时，API 侧无 filter。
-        # 注意不能退回 list_records：列表 API 会把富文本字段压成纯文本，丢内嵌
-        # 链接（关联台区缺陷表 等字段依赖 search 分段，2026-12-15 实锤）。
-        # search 无 filter 时 page_token 可能失效（每页重复返回同前 500 条，
-        # 2026-12-14），用 record_id 去重护栏：检测到重复页即截断并标记。
-        records, has_more, page_token = [], True, None
-        seen_ids = set()
-        deduped = False
-        while has_more and len(records) < 2000:
-            data = _search(None, page_token)
-            if "_error" in data:
-                return {"ok": False, "detail": data["_error"]}
-            page_items = data.get("items") or []
-            new_items = [it for it in page_items if it.get("record_id") not in seen_ids]
-            if page_items and not new_items:
-                deduped = True  # page_token 失效：重复返回，截断
-                break
-            for it in new_items:
-                seen_ids.add(it.get("record_id"))
-            records += new_items
-            has_more, page_token = data.get("has_more"), data.get("page_token")
-        if deduped and len(records) < 2000:
-            # search 分页失效截断后，用 list_records 补齐尾部（列表 API 分页稳定，
-            # 但富文本内嵌链接会丢——仅影响补齐部分，已在 meta 标注）
-            p, lr_has_more = {"base_token": params["base_token"],
-                              "table_id": params["table_id"], "page_size": 500}, True
-            while lr_has_more and len(records) < 2000:
-                lr = feishu_base_list_records(p, ctx)
-                if not lr.get("ok"):
+    fallback = False
+    while True:
+        if not api_conds:
+            # 全部条件都拆到客户端（date/AutoNumber 降级）或无条件时，API 侧无 filter。
+            # 注意不能退回 list_records：列表 API 会把富文本字段压成纯文本，丢内嵌
+            # 链接（关联台区缺陷表 等字段依赖 search 分段，2026-12-15 实锤）。
+            # search 无 filter 时 page_token 可能失效（每页重复返回同前 500 条，
+            # 2026-12-14），用 record_id 去重护栏：检测到重复页即截断并标记。
+            records, has_more, page_token = [], True, None
+            seen_ids = set()
+            deduped = False
+            while has_more and len(records) < 2000:
+                data = _search(None, page_token)
+                if "_api_error" in data:
+                    err = data["_api_error"]
+                    return {"ok": False,
+                            "detail": f"飞书 API 错误（显式上抛，不吞成空结果）："
+                                      f"code={err.get('code')} msg={err.get('msg')}"}
+                page_items = data.get("items") or []
+                new_items = [it for it in page_items if it.get("record_id") not in seen_ids]
+                if page_items and not new_items:
+                    deduped = True  # page_token 失效：重复返回，截断
                     break
-                for it in lr.get("records") or []:
-                    if it.get("record_id") not in seen_ids:
-                        seen_ids.add(it.get("record_id"))
-                        records.append(it)
-                p["page_token"] = lr.get("page_token")
-                lr_has_more = bool(lr.get("has_more")) and p["page_token"]
-    else:
-        data = _search(api_conds)
-        if "_error" in data:
-            return {"ok": False, "detail": data["_error"]}
-        records, has_more, page_token = data.get("items") or [], data.get("has_more"), data.get("page_token")
-        # 分页取全（上限 2000 条），供客户端日期过滤
-        while has_more and page_token and len(records) < 2000:
-            data = _search(api_conds, page_token)
-            if "_error" in data:
-                break
-            records += data.get("items") or []
-            has_more, page_token = data.get("has_more"), data.get("page_token")
+                for it in new_items:
+                    seen_ids.add(it.get("record_id"))
+                records += new_items
+                has_more, page_token = data.get("has_more"), data.get("page_token")
+            if deduped and len(records) < 2000:
+                # search 分页失效截断后，用 list_records 补齐尾部（列表 API 分页稳定，
+                # 但富文本内嵌链接会丢——仅影响补齐部分，已在 meta 标注）
+                p, lr_has_more = {"base_token": params["base_token"],
+                                  "table_id": params["table_id"], "page_size": 500}, True
+                while lr_has_more and len(records) < 2000:
+                    lr = feishu_base_list_records(p, ctx)
+                    if not lr.get("ok"):
+                        break
+                    for it in lr.get("records") or []:
+                        if it.get("record_id") not in seen_ids:
+                            seen_ids.add(it.get("record_id"))
+                            records.append(it)
+                    p["page_token"] = lr.get("page_token")
+                    lr_has_more = bool(lr.get("has_more")) and p["page_token"]
+            total_records = records
+        else:
+            data = _search(api_conds)
+            if "_api_error" in data:
+                err = data["_api_error"]
+                # AutoNumber 下推被拒（1254018 InvalidFilter）→ 降级客户端过滤重试
+                if (str(err.get("code")) == str(_AUTON_FILTERABLE_CODE)
+                        and auton_server_pushed and not fallback):
+                    fallback = True
+                    for c in conds:
+                        if c.get("field_name") in auton_fields:
+                            auton_client_conds.append(c)
+                    api_conds = [c for c in api_conds
+                                 if c.get("field_name") not in auton_fields]
+                    continue
+                return {"ok": False,
+                        "detail": f"飞书 API 错误（显式上抛，不吞成空结果）："
+                                  f"code={err.get('code')} msg={err.get('msg')}"}
+            records, has_more, page_token = data.get("items") or [], data.get("has_more"), data.get("page_token")
+            # 分页取全（上限 2000 条），供客户端日期/降级过滤
+            while has_more and page_token and len(records) < 2000:
+                data = _search(api_conds, page_token)
+                if "_api_error" in data:
+                    break
+                records += data.get("items") or []
+                has_more, page_token = data.get("has_more"), data.get("page_token")
+            total_records = records
+        break
 
     if date_conds:
-        records = [r for r in records
-                   if _match_dates(r.get("fields") or {}, date_conds)]
-    if auton_conds:
-        records = [r for r in records
-                   if _match_auton(r.get("fields") or {}, auton_conds)]
+        total_records = [r for r in total_records
+                         if _match_dates(r.get("fields") or {}, date_conds)]
+    if auton_client_conds:
+        total_records = [r for r in total_records
+                         if _match_auton(r.get("fields") or {}, auton_client_conds)]
 
-    return {"ok": True, "records": records[:page_size] if page_size < len(records) else records,
-            "matched_total": len(records),
-            "has_more": len(records) > page_size,
+    client_fields = {c.get("field_name") for c in date_conds}  # 仅列实际拆出的字段
+    if auton_client_conds:
+        client_fields |= {c.get("field_name") for c in auton_client_conds}
+
+    return {"ok": True,
+            "records": total_records[:page_size] if page_size < len(total_records) else total_records,
+            "matched_total": len(total_records),
+            "has_more": len(total_records) > page_size,
             "meta": {"fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                      "date_filtered_client_side": bool(date_conds),
-                     "client_side_fields": sorted(client_fields) if client_fields else [],
-                     "pagination_deduped": bool(deduped)}}
+                     "autonumber_server_side": auton_server_pushed and not fallback,
+                     "autonumber_normalized": auton_normalized,
+                     "autonumber_fallback_client_side": fallback,
+                     "client_side_fields": sorted(client_fields),
+                     "pagination_deduped": bool(deduped) if not api_conds else False}}
 
 
 def _auton_text(v) -> str:
