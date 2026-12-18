@@ -12,7 +12,7 @@ kb 目录解析优先级：
 import os
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 
 
 def resolve_kb_dir(explicit: Path | str | None = None) -> Path:

@@ -7,8 +7,8 @@
   或应用入口：设置 KBOS_KB_DIR 后调用 kbos.mcp_server.main()
 
 暴露工具：
-  kb_search / kb_get / kb_trace / kb_summary / kb_howto / kb_lint / kb_propose
-  kb_ingest / kb_commit / kb_gaps / adapter_list
+  kb_version / kb_search / kb_get / kb_trace / kb_summary / kb_howto / kb_lint
+  kb_propose / kb_ingest / kb_commit / kb_gaps / adapter_list
   data_fetch / task_list / task_get / task_preview / task_run
 """
 import argparse
@@ -20,12 +20,28 @@ import yaml
 from mcp.server.fastmcp import FastMCP
 
 from kbos import kb_core, kb_data, kb_task, resolve_kb_dir
+from kbos import __version__  # 版本号随包走：0.1.2 起 MCP server 显式暴露（2026-12-18）
 import kbos.kb_lint as kb_lint_mod  # 模块导入（from-import 会拿到 kb_core.kb_lint 函数，导致 kb_lint 工具报 'function' object has no attribute 'lint_kb'）
 from kbos import adapters
 
 KB_DIR = resolve_kb_dir()
 
-mcp = FastMCP("kbos")
+# 服务名带版本号：Agent 在客户端服务列表即可分辨加载的是哪个版本（可管理性）
+mcp = FastMCP(f"kbos@v{__version__}")
+
+
+@mcp.tool()
+def kb_version() -> str:
+    """返回本 MCP Server 加载的 kbos 版本与构建自检信息（版本号迭代即代表行为有变）。
+    Agent 排障/复现问题时应先调用本工具确认运行版本，避免把旧版行为当现行契约。"""
+    from kbos.adapters import adp_feishu_base as _fb  # 自检：适配器实现加载路径
+    return json.dumps({
+        "kbos_version": __version__,
+        "kb_dir": str(KB_DIR),
+        "kbos_pkg": str(Path(kb_core.__file__).parent),
+        "adp_feishu_base": _fb.__file__,
+        "python": sys.version.split()[0],
+    }, ensure_ascii=False)
 
 
 @mcp.tool()
