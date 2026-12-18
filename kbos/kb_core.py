@@ -326,8 +326,19 @@ def kb_propose(diff: dict, kb_dir: Path = KB_DIR) -> dict:
             return ".".join(parts[:2])
         return ref
 
-    universe = set(entries) | set(adds)
-    for eid, e in {**entries, **adds}.items():
+    # 校验 universe：磁盘现状 + 本 diff 的 update 合并。
+    # 若只看磁盘现状，存量脏引用将永远无法经 update 修正（校验先于落盘，update 不参与则恒失败）。
+    universe_entries = dict(entries)
+    for u in updates:
+        uid = u.get("id")
+        if uid in universe_entries:
+            merged = dict(universe_entries[uid])
+            patch = u.get("fields") if isinstance(u.get("fields"), dict) else {
+                k: v for k, v in u.items() if k != "id"}
+            merged.update(patch)
+            universe_entries[uid] = merged
+    universe = set(universe_entries) | set(adds)
+    for eid, e in {**universe_entries, **adds}.items():
         for fld in ("located_in", "adapter", "fetch_via", "sop_ref", "related_flow"):
             ref = e.get(fld)
             if ref and ref != "unknown" and _resolve_ref(ref) not in universe:

@@ -2,7 +2,7 @@
 """kbos.adapters —— adapter 基础设施：注册表 + 统一调用入口（M3）。
 
 声明在 <kb>/adapters/*.yaml，实现代码在 kbos 包内置 adapters（adp_http / adp_browser /
-adp_feishu_base）或应用仓自有模块（经 register() 注册）。每个 Adapter 实现统一接口：
+adp_feishu_base / adp_local_file）或应用仓自有模块（经 register() 注册）。每个 Adapter 实现统一接口：
 
     describe() -> actions 清单
     call(action, params, ctx) -> dict（含 ok / data / meta）
@@ -26,6 +26,7 @@ BUILTIN_ACTION_MAP = {
     "adp.http": "kbos.adapters.adp_http",
     "adp.browser": "kbos.adapters.adp_browser",
     "adp.feishu-base": "kbos.adapters.adp_feishu_base",
+    "adp.local-file": "kbos.adapters.adp_local_file",
 }
 
 # 应用自有 adapter 注册表：id → 完整模块路径（应用入口调用 register() 注入）
