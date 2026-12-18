@@ -35,3 +35,9 @@ schema_version: 1
 doc: |
   飞书 Base 取数适配器。records 现取现用不落盘（P1）；list_fields 供 healthcheck
   做 schema 漂移比对。凭据本体不进 KB，auth_ref 指向环境变量名。
+  【2026-12-18 瞬态网络重试加固】快照任务 tasks 通道当日 3 步失败（requirements/tasks
+  TLS 握手超时、progress 读超时），实锤为网络抖动下单次握手超时即整通道 ok:false
+  （tasks 0 条透传）；分页/过滤逻辑本身经 fetch_weekly_dms.py 直连基准比对无缺陷
+  （adapter 全量与直连 record_id 完全一致）。_send 现按 3 轮「默认通道→直连」交替
+  重试（轮间退避 2s/3s；HTTPError 非瞬态立即上抛），search_records 同步改走 _send。
+  过渡口径：修复重启前如快照通道失败，用 fetch_weekly_dms.py 直连取数（内置重试）。

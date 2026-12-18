@@ -230,6 +230,65 @@ class TestBodyErrorSurfaced(unittest.TestCase):
         self.assertIn("HTTP400", res["detail"])
 
 
+class TestSendRetry(unittest.TestCase):
+    """2026-12-18 快照任务 tasks 通道事故回归：TLS 握手超时等瞬态网络错误
+    必须自动重试（默认通道→直连交替），不得单次失败即整通道 ok:false。"""
+
+    def test_transient_timeout_then_direct_success(self):
+        """urlopen 握手超时 → 直连兜底命中，结果正常返回。"""
+        ok_resp = _FakeResp({"code": 0, "data": {"items": [
+            {"record_id": "r1", "fields": {}}]}})
+        calls = {"urlopen": 0, "direct": 0}
+
+        def flaky_urlopen(req, timeout=None):
+            calls["urlopen"] += 1
+            raise TimeoutError("The handshake operation timed out")
+
+        class _FakeConn:
+            def getresponse(self):
+                return ok_resp
+
+        def direct_ok(req, timeout):
+            """首轮直连也超时，第二轮命中——覆盖跨轮重试路径。"""
+            calls["direct"] += 1
+            if calls["direct"] == 1:
+                raise TimeoutError("The handshake operation timed out")
+            return _FakeConn()
+
+        with mock.patch.object(adp, "_tenant_token",
+                               return_value={"ok": True, "token": "fake"}), \
+             mock.patch("kbos.adapters.adp_feishu_base.urllib.request.urlopen",
+                        flaky_urlopen), \
+             mock.patch.object(adp, "_open_direct", direct_ok), \
+             mock.patch.object(adp.time, "sleep"):
+            res = adp.feishu_base_list_records(
+                {"base_token": BASE_TOKEN, "table_id": TABLE_ID}, {})
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["records"]), 1)
+        self.assertEqual(calls["urlopen"], 2)   # 第 2 轮重试命中
+        self.assertEqual(calls["direct"], 2)    # 每轮都有直连兜底
+
+    def test_persistent_failure_raises_after_retries(self):
+        """两路持续超时 → 重试用尽后显式上抛（由调用方包装成 ok:false+连接失败）。"""
+        def always_timeout(req, timeout=None):
+            raise TimeoutError("The handshake operation timed out")
+
+        def direct_timeout(req, timeout):
+            raise TimeoutError("The handshake operation timed out")
+
+        with mock.patch.object(adp, "_tenant_token",
+                               return_value={"ok": True, "token": "fake"}), \
+             mock.patch("kbos.adapters.adp_feishu_base.urllib.request.urlopen",
+                        always_timeout), \
+             mock.patch.object(adp, "_open_direct", direct_timeout), \
+             mock.patch.object(adp.time, "sleep"):
+            res = adp.feishu_base_list_records(
+                {"base_token": BASE_TOKEN, "table_id": TABLE_ID}, {})
+        self.assertFalse(res["ok"])
+        self.assertIn("连接失败", res["detail"])
+        self.assertIn("handshake", res["detail"])
+
+
 class TestDedupGuard(unittest.TestCase):
     def test_pagination_deduped_and_completion(self):
         """无 filter 时 page_token 失效（重复页）→ 去重截断 + list_records 补齐。"""

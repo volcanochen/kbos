@@ -35,12 +35,35 @@ def _open_direct(req: "urllib.request.Request", timeout: int):
     return conn
 
 
+# 瞬态网络错误重试：默认通道 + 直连交替为一轮，共 3 轮（轮间退避 2s/3s）。
+# 2026-12-18 快照任务 tasks 通道事故：网络抖动下 TLS 握手超时（_ssl.c:983
+# handshake operation timed out），单次失败即整通道 ok:false（tasks 0 条透传）；
+# 此前 _send 无任何首调重试。HTTPError 非瞬态（服务端明确响应），立即上抛。
+_RETRY_ROUNDS = 3
+_RETRY_BACKOFF = (0, 2, 3)
+
+
 def _send(req, timeout: int):
-    """先走系统默认（兼容确需代理的网络），失败则直连兜底。返回 response 上下文。"""
-    try:
-        return urllib.request.urlopen(req, timeout=timeout)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return _open_direct(req, timeout).getresponse()
+    """先走系统默认（兼容确需代理的网络），失败则直连兜底；瞬态网络错误
+    （TLS 握手超时/读超时/连接失败）按 _RETRY_ROUNDS 轮交替重试。
+    返回 response 上下文。"""
+    last = None
+    for attempt in range(_RETRY_ROUNDS):
+        if _RETRY_BACKOFF[attempt]:
+            time.sleep(_RETRY_BACKOFF[attempt])
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+        try:  # 直连兜底（绕开本机可能不可达的代理）
+            return _open_direct(req, timeout).getresponse()
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+    raise last
 
 
 def _post_json(url: str, payload: dict, timeout: int = 15) -> dict:
@@ -217,7 +240,7 @@ def feishu_base_search_records(params: dict, ctx: dict) -> dict:
                                      headers={"Authorization": f"Bearer {t['token']}",
                                               "Content-Type": "application/json; charset=utf-8"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _send(req, timeout=20) as resp:
                 parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
             # body 级错误码显式上抛（HTTP 可能仍是 200）——绝不吞成空结果
             if parsed.get("code") not in (0, None):
