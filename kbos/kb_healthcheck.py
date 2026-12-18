@@ -13,6 +13,7 @@
 退出码：0 = 无漂移或全部 auto_ok；1 = 存在 needs_human 漂移；2 = 取数失败。
 """
 import json
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
@@ -35,9 +36,21 @@ def load_rules(kb_dir: Path):
     return yaml.safe_load((kb_dir / "rules.yaml").read_text(encoding="utf-8"))["schema_drift"]
 
 
+def _lark_cli():
+    """解析 lark-cli 可执行文件绝对路径。
+
+    Windows 上 npm 全局装的是 lark-cli.cmd（无 .exe），CreateProcess 按裸名
+    "lark-cli" 找不到 → WinError 2（2026-12-18 修复）。shutil.which 按 PATHEXT
+    解析出 .cmd/.exe 实际路径；找不到时抛错并给出提示。"""
+    p = shutil.which("lark-cli")
+    if not p:
+        raise RuntimeError("找不到 lark-cli：请确认 npm 全局 bin（或 WorkBuddy binaries）目录在 PATH 中")
+    return p
+
+
 def live_fields(base_token, table_id, as_user=True):
     """经 lark-cli 现取字段列表，返回 {field_id: {...}}；异常抛出。"""
-    cmd = ["lark-cli", "base", "+field-list", "--base-token", base_token,
+    cmd = [_lark_cli(), "base", "+field-list", "--base-token", base_token,
            "--table-id", table_id, "--as", "user" if as_user else "bot"]
     out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=120)
     data = json.loads(out.stdout)
@@ -53,7 +66,7 @@ def _make_link_resolver(base_token, as_user):
     （from:"任务表"）切到 ID 引用（from:"tblRGxsznqwQE2mb"），字段本体未变，
     严格逐键比对导致 7 张表全量误报 stale。此解析器把两侧的名称引用统一
     解析为 ID 后比对；解析失败保持原值（保守，仍会报 diff）。"""
-    out = subprocess.run(["lark-cli", "base", "+table-list", "--base-token", base_token,
+    out = subprocess.run([_lark_cli(), "base", "+table-list", "--base-token", base_token,
                           "--as", "user" if as_user else "bot"],
                          capture_output=True, text=True, encoding="utf-8", timeout=120)
     data = json.loads(out.stdout)
