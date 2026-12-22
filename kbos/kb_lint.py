@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """kb.lint —— 知识库自检（A1）。
 检查项：id 唯一、schema 字段合规、引用可解析、孤儿条目、关系环、
-stale 覆盖（status=stale 的 dataset 必须有 captured_at 说明）、缺 source_quote、
+下线/过期覆盖（status=stale/retired 必须有 reason）、缺 source_quote、
 快照一致性（schema-snapshots 基线与 dataset id 一一对应，改名需同步迁移快照）。
 Agent 每次改完 KB 必须本工具通过才算完成；kb.propose 落盘前也调用本模块。
 
@@ -244,11 +244,12 @@ def lint_kb(kb_dir: Path, quiet: bool = False) -> tuple[int, str]:
         if state.get(node) is None:
             dfs(node, [])
 
-    # 6) stale 覆盖：status=stale 的 dataset 必须有 stale_reason
+    # 6) 下线/过期覆盖：status=stale/retired 的条目必须有 reason（stale_reason 或 status_reason）
     for path, data in iter_entries(kb_dir, types_cfg):
-        if data.get("type") == "dataset" and data.get("status") == "stale":
-            if not data.get("stale_reason"):
-                lint.error(f"{path.name}:{data.get('id')}: dataset 标记 stale 但缺 stale_reason")
+        if data.get("status") in ("stale", "retired"):
+            if not (data.get("stale_reason") or data.get("status_reason")):
+                lint.error(f"{path.name}:{data.get('id')}: status={data['status']} 但缺 "
+                           f"stale_reason/status_reason（kb.set_status 会自动写入）")
 
     # 7) 快照一致性：schema-snapshots 基线按 dataset id 命名，改名（id 变更）必须同步迁移，
     #    否则每日健康检查对新 id 找不到基线，会误走“首次建基线”分支，captured_at 不再回写

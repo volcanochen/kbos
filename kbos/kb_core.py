@@ -96,7 +96,8 @@ def _adjacency(edges: list, confirmed_only: bool):
 # ---------- 查询 ----------
 
 def kb_search(query: str, etype: Optional[str] = None, kb_dir: Path = KB_DIR, limit: int = 10) -> list:
-    """全文+结构化检索。命中权重：id/aliases 精确 > id/name/aliases 包含 > doc 包含。"""
+    """全文+结构化检索（0.1.4 起别名支持子串匹配；只索引条目元数据，不索引 locator 指向的本体正文）。
+    命中权重：id/aliases 精确 > id/name/aliases 包含 > doc 包含。"""
     entries = load_entries(kb_dir)
     q = query.strip().lower()
     scored = []
@@ -117,7 +118,9 @@ def kb_search(query: str, etype: Optional[str] = None, kb_dir: Path = KB_DIR, li
                 score += 40
             elif t in eid.lower():
                 score += 20
-            if t in aliases:
+            # 别名子串匹配（0.1.4）：别名是检索词的预埋集合，整串相等过严——
+            # 如 alias "sys.phsmc 设计细节" 应被 "phsmc" 命中
+            if any(t in a for a in aliases):
                 score += 16
             if t in name:
                 score += 12

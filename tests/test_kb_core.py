@@ -58,6 +58,27 @@ class TestQuery(unittest.TestCase):
         hits = kb_core.kb_search("test.items", kb_dir=self.kb)
         self.assertTrue(any(h["id"] == "ds.test.items" for h in hits))
 
+    def test_search_alias_substring_match(self):
+        """0.1.4：别名子串匹配——alias 'sys.phsmc 设计细节' 应被 'phsmc' 命中。"""
+        (self.kb / "artifacts").mkdir(exist_ok=True)
+        (self.kb / "artifacts" / "a.yaml").write_text(yaml.safe_dump({
+            "id": "art.demo", "type": "artifact", "name": "演示文档", "aliases": [],
+            "source_quote": "单测构造。", "ingested_at": "2026-12-21", "schema_version": 1,
+        }, allow_unicode=True), encoding="utf-8")
+        (self.kb / "artifacts" / "b.yaml").write_text(yaml.safe_dump({
+            "id": "art.phsmc", "type": "artifact", "name": "某服务设计文档",
+            "aliases": ["sys.phsmc 设计细节"],
+            "source_quote": "单测构造。", "ingested_at": "2026-12-21", "schema_version": 1,
+            "doc": "设计细节文档。",
+        }, allow_unicode=True), encoding="utf-8")
+        hits = kb_core.kb_search("phsmc", kb_dir=self.kb)
+        self.assertTrue(any(h["id"] == "art.phsmc" for h in hits),
+                        "别名子串未命中：phsmc 应命中 alias 'sys.phsmc 设计细节'")
+        hit = next(h for h in hits if h["id"] == "art.phsmc")
+        self.assertGreaterEqual(hit["score"], 16)  # 别名子串至少 16 分
+        # 对照：无相关别名的条目不命中
+        self.assertFalse(any(h["id"] == "art.demo" for h in hits))
+
     def test_get_and_missing(self):
         e = kb_core.kb_get("ds.test.items", self.kb)
         self.assertEqual(e["locator"]["url"], "http://127.0.0.1:1/x")

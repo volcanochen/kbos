@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kbos"
-version = "0.1.2"
+version = "0.1.4"
 description = "kbos —— 知识库管理内核：Agent 自维护元数据知识库的确定性管理基础设施（门禁 / MCP 工具面 / 健康检查 / 审计）"
 readme = "README.md"
 requires-python = ">=3.12"

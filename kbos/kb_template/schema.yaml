@@ -12,6 +12,14 @@ common_required_fields:
   - ingested_at
   - schema_version
 
+# 生命周期字段（2026-12-21 管理通道扩容，管理员确认）：任意实体均可携带，
+# 由 kb.set_status（MCP 工具 kb_set_status）写入，lint 对 stale/retired 强制要求 reason。
+common_optional_lifecycle_fields: &lifecycle
+  status:              {required: false}   # active | stale | retired（dataset 在 fields 内单独列 enum）
+  status_reason:       {required: false}   # stale/retired 原因（kb.set_status 强制）
+  status_changed_at:   {required: false}   # 最近状态变更时间（工具自动写）
+  status_changed_by:   {required: false}   # 最近状态变更发起方（agent 名）
+
 types:
   source:
     file_dir: kb/sources
@@ -23,6 +31,7 @@ types:
       auth_ref:  {required: false}          # 只存凭据位置，不存凭据本体
       owner:     {required: false}
       datasets:  {required: false, list_of_ref: dataset}
+      <<: *lifecycle
   dataset:
     file_dir: kb/datasets
     id_prefix: ds
@@ -33,14 +42,16 @@ types:
       schema_summary: {required: false}
       freshness:     {required: false, enum: [realtime, daily, weekly, static]}
       captured_at:   {required: false}
-      status:        {required: false, enum: [active, stale]}
+      status:        {required: false, enum: [active, stale, retired]}   # 2026-12-21 扩容 retired（kb.set_status 管理通道，管理员确认）
       fetch_via:     {required: false, ref_type: adapter_action}
+      <<: *lifecycle
   flow:
     file_dir: kb/flows
     id_prefix: flow
     fields:
       cadence: {required: false}
       stages:  {required: false, list_of_ref: activity}
+      <<: *lifecycle
   activity:
     file_dir: kb/activities
     id_prefix: act
@@ -51,6 +62,7 @@ types:
       tool_ref:  {required: false}
       sop_ref:   {required: false, ref_type: artifact}
       criteria:  {required: false}          # 完成判据
+      <<: *lifecycle
   artifact:
     file_dir: kb/artifacts
     id_prefix: art
@@ -59,12 +71,14 @@ types:
       format:    {required: false}
       version:   {required: false}
       related_flow: {required: false, ref_type: flow}
+      <<: *lifecycle
   adapter:
     file_dir: kb/adapters
     id_prefix: adp
     fields:
       implements: {required: false}          # 代码位置
       actions:    {required: false}          # [{name, params_schema, mode: readonly|write, risk}]
+      <<: *lifecycle
   task:
     file_dir: kb/tasks
     id_prefix: task
@@ -74,6 +88,7 @@ types:
       assert:  {required: false}
       outputs: {required: false, list_of_ref: artifact}
       audit:   {required: false}
+      <<: *lifecycle
 
 relations:
   file: kb/relations.graph.jsonl

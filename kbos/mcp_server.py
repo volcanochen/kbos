@@ -9,7 +9,8 @@
 暴露工具：
   kb_version / kb_search / kb_get / kb_trace / kb_summary / kb_howto / kb_lint
   kb_propose / kb_ingest / kb_commit / kb_gaps / adapter_list
-  data_fetch / task_list / task_get / task_preview / task_run
+  data_fetch / kb_set_status / kb_remove
+  task_list / task_get / task_preview / task_run
 """
 import argparse
 import json
@@ -20,7 +21,8 @@ import yaml
 from mcp.server.fastmcp import FastMCP
 
 from kbos import kb_core, kb_data, kb_task, resolve_kb_dir
-from kbos import __version__  # 版本号随包走：0.1.2 起 MCP server 显式暴露（2026-12-18）
+from kbos import kb_maint  # M2.6 维护通道：使能/停用与删除
+from kbos import __version__  # 版本号随包走：0.1.4 起 kb_search 别名子串匹配（2026-12-21）
 import kbos.kb_lint as kb_lint_mod  # 模块导入（from-import 会拿到 kb_core.kb_lint 函数，导致 kb_lint 工具报 'function' object has no attribute 'lint_kb'）
 from kbos import adapters
 
@@ -46,7 +48,9 @@ def kb_version() -> str:
 
 @mcp.tool()
 def kb_search(query: str, type: str = "", limit: int = 10) -> str:
-    """检索知识条目（全文+结构化）。type 可选：source/dataset/flow/activity/artifact/adapter/task。"""
+    """检索知识条目（全文+结构化，0.1.4 起别名支持子串匹配）。type 可选：source/dataset/flow/activity/artifact/adapter/task。
+    注意：只索引条目元数据（id/name/aliases/doc），不索引 locator 指向的本体正文；
+    需要本体内容时先 kb_search 定位条目，再按条目类型取原文（dataset→data_fetch，artifact→locator 文件）。"""
     result = kb_core.kb_search(query, etype=type or None, kb_dir=KB_DIR, limit=limit)
     return json.dumps({"query": query, "hits": result}, ensure_ascii=False)
 
@@ -88,7 +92,7 @@ def kb_howto(topic: str) -> str:
 
 @mcp.tool()
 def kb_lint() -> str:
-    """知识库自检：id 唯一、引用可解析、孤儿、关系环、stale 覆盖、缺 source_quote。"""
+    """知识库自检：id 唯一、引用可解析、孤儿、关系环、stale/retired 缺 status_reason（规则 6，任意实体）、缺 source_quote。"""
     code, report = kb_lint_mod.lint_kb(KB_DIR)
     return json.dumps({"exit_code": code, "report": report.strip()}, ensure_ascii=False)
 
@@ -140,7 +144,8 @@ def data_fetch(dataset_id: str, params: dict | None = None,
     """经 dataset 登记的 fetch_via 现取真实数据（不落盘本体，P1）。
     分页：结果带 has_more 时自动翻页聚合全部 records（上限 MAX_PAGES=20）；
     显式传 page_token 则按手动翻页处理。params 可含 fetch_action 覆盖同 adapter 的只读 action。
-    门禁：G6 stale/captured_at 过期拒绝（confirm_stale=true 可确认过期但不可确认 stale）；
+    门禁 G6 状态拒绝：dataset status=stale/retired 一律拒绝取数，confirm_stale 无法绕过；
+    stale 需人工更新后 kb_set_status 恢复 active，retired 文案会引导恢复路径（0.1.3 起 retired 也拒绝）。
     G5 仅 readonly action。审计留痕 kb/runs/tool-calls.jsonl（P6）。"""
     try:
         p = dict(params or {})
@@ -151,6 +156,41 @@ def data_fetch(dataset_id: str, params: dict | None = None,
     except kb_data.FetchDenied as e:
         return json.dumps({"ok": False, "denied": True, "reason": str(e)},
                           ensure_ascii=False)
+    except kb_core.KbError as e:
+        return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def kb_set_status(id: str, status: str, reason: str = "", agent: str = "unknown") -> str:
+    """使能/停用通道（M2.6）：把任意条目 status 置为 active | stale | retired。
+    active=使能/恢复上线；stale=数据过期待更新；retired=下线/废弃（如本体已由其他条目承接）。
+    门禁：stale/retired 必须附 reason；status 变更自动写 status_reason/status_changed_at/status_changed_by。
+    联动：dataset status=stale/retired 后 data_fetch 拒绝取数（G6）。
+    删除请用 kb_remove（不可逆）。审计留痕 kb/runs/tool-calls.jsonl（P6）。"""
+    try:
+        return json.dumps(kb_maint.kb_set_status(id, status, reason, agent=agent, kb_dir=KB_DIR),
+                          ensure_ascii=False)
+    except kb_maint.MaintDenied as e:
+        return json.dumps({"ok": False, "denied": True, "reason": str(e)}, ensure_ascii=False)
+    except kb_core.KbError as e:
+        return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def kb_remove(id: str, reason: str = "", confirm: bool = False,
+              approved_by: str = "", agent: str = "unknown") -> str:
+    """删除通道（M2.6，不可逆）：删除条目 YAML + 自动摘除涉及该 id 的关系边 + 清理其他条目的列表型引用成员。
+    门禁：必须 confirm=true 且附 reason（审计要求）；
+    存在单引用 blocker（如 dataset.fetch_via 指向待删 adapter）时拒绝并列出清单，
+    需先处理引用方——本工具不做级联删除。schema-snapshots 快照保留（runs/ 只增不改）。
+    建议先用 kb_set_status(id, 'retired', reason) 软下线观察，再执行删除。
+    审计留痕 kb/runs/tool-calls.jsonl（P6）。"""
+    try:
+        return json.dumps(kb_maint.kb_remove(id, reason, confirm=confirm,
+                                             agent=agent, approved_by=approved_by, kb_dir=KB_DIR),
+                          ensure_ascii=False)
+    except kb_maint.MaintDenied as e:
+        return json.dumps({"ok": False, "denied": True, "reason": str(e)}, ensure_ascii=False)
     except kb_core.KbError as e:
         return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
 

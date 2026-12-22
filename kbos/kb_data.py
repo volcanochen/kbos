@@ -35,10 +35,13 @@ def data_fetch(dataset_id: str, params: dict | None = None,
     if not ds or ds["_type"] != "dataset":
         raise kb_core.KbError(f"dataset 不存在：{dataset_id}")
 
-    # G6：stale 拒绝
-    if ds.get("status") == "stale":
-        raise FetchDenied(f"G6：{dataset_id} 已标记 stale"
-                          f"（{ds.get('stale_reason', 'reason unknown')}），需人工更新 locator")
+    # G6：stale / retired 拒绝（retired=已下线，见 kb_maint.kb_set_status）
+    if ds.get("status") in ("stale", "retired"):
+        reason = ds.get("stale_reason") or ds.get("status_reason") or "reason unknown"
+        if ds.get("status") == "stale":
+            raise FetchDenied(f"G6：{dataset_id} 已标记 stale（{reason}），需人工更新 locator")
+        raise FetchDenied(f"G6：{dataset_id} 已 retired（{reason}），已下线；"
+                          "如需恢复请用 kb.set_status 置回 active")
 
     fetch_via = ds.get("fetch_via")
     if not fetch_via or fetch_via == "unknown":
