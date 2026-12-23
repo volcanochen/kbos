@@ -1,10 +1,17 @@
 # -*- coding: utf-8 -*-
-"""kbos.mcp_server —— MCP Server（stdio，供任意 MCP 客户端/Agent 接入）。
+"""kbos.mcp_server —— MCP Server（供任意 MCP 客户端/Agent 接入）。
 
 用法：
-  python -m kbos.mcp_server [--kb <kb 目录>]
+  python -m kbos.mcp_server [--kb <kb 目录>] [--mode stdio|server]
   kbos-mcp [--kb <kb 目录>]
   或应用入口：设置 KBOS_KB_DIR 后调用 kbos.mcp_server.main()
+
+运行模式（--mode，或环境变量 KBOS_MCP_MODE）：
+  stdio  （默认）标准输入输出，单客户端进程内接入（如 IDE/Agent 启动子进程）。
+  server （别名 http / streamable-http / sse）网络服务模式：
+         以 streamable-http（或 sse）监听 host:port，多个客户端经网络接入同一 KB 实例。
+         host/port 由 --host/--port 或环境变量 KBOS_MCP_HOST / KBOS_MCP_PORT 控制，
+         默认 127.0.0.1:8931；端点路径 streamable-http 为 /mcp，sse 为 /sse。
 
 暴露工具：
   kb_version / kb_search / kb_get / kb_trace / kb_summary / kb_howto / kb_lint
@@ -14,6 +21,7 @@
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -224,19 +232,60 @@ def task_run(id: str, params: dict | None = None, preview_token: str = "",
         return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
 
 
-def main(kb_dir: Path | str | None = None) -> None:
-    """启动 stdio MCP Server。kb_dir 显式传入优先于环境变量。"""
+SERVER_MODE_ALIASES = {"server", "http", "streamable-http", "sse"}
+DEFAULT_SERVER_HOST = "127.0.0.1"
+DEFAULT_SERVER_PORT = 8931
+
+
+def main(kb_dir: Path | str | None = None,
+         mode: str | None = None,
+         host: str | None = None,
+         port: int | None = None) -> None:
+    """启动 MCP Server。kb_dir 显式传入优先于环境变量。
+
+    mode 取值：
+      stdio（默认）          —— 单客户端 stdio 接入（原行为，完全向后兼容）。
+      server / http / sse    —— 网络服务模式，多客户端经 host:port 接入同一 KB 实例。
+    mode/host/port 未显式给出时依次取环境变量 KBOS_MCP_MODE / KBOS_MCP_HOST / KBOS_MCP_PORT。
+    """
     global KB_DIR
     if kb_dir:
         KB_DIR = resolve_kb_dir(kb_dir)
-    mcp.run()
+
+    mode = (mode or os.environ.get("KBOS_MCP_MODE") or "stdio").strip().lower()
+
+    if mode == "stdio":
+        mcp.run()
+    elif mode in SERVER_MODE_ALIASES:
+        host = host or os.environ.get("KBOS_MCP_HOST") or DEFAULT_SERVER_HOST
+        port = int(port or os.environ.get("KBOS_MCP_PORT") or DEFAULT_SERVER_PORT)
+        mcp.settings.host = host
+        mcp.settings.port = port
+        transport = "sse" if mode == "sse" else "streamable-http"
+        print(f"[kbos-mcp] server mode: transport={transport} http://{host}:{port}"
+              f"{'/sse' if transport == 'sse' else '/mcp'}", file=sys.stderr)
+        mcp.run(transport=transport)
+    else:
+        raise SystemExit(f"未知运行模式：{mode!r}（可选：stdio / server / sse）")
 
 
 def cli() -> None:
-    ap = argparse.ArgumentParser(description="kbos MCP Server (stdio)")
+    ap = argparse.ArgumentParser(description="kbos MCP Server (stdio / server)")
     ap.add_argument("--kb", default=None, help="kb 目录（默认 KBOS_KB_DIR 或 cwd/kb）")
+    ap.add_argument("--mode", default=None,
+                    help="运行模式：stdio（默认）| server（网络服务，streamable-http）| sse；"
+                         "也可用环境变量 KBOS_MCP_MODE")
+    ap.add_argument("--host", default=None, help="server 模式监听地址（默认 KBOS_MCP_HOST 或 127.0.0.1）")
+    ap.add_argument("--port", type=int, default=None,
+                    help="server 模式监听端口（默认 KBOS_MCP_PORT 或 8931）")
     args = ap.parse_args()
-    main(args.kb)
+    main(args.kb, mode=args.mode, host=args.host, port=args.port)
+
+
+def cli_server() -> None:
+    """独立入口：默认以网络服务模式启动（等价 kbos-mcp --mode server）。"""
+    sys.argv += ["--mode", "server"]
+    cli()
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 kbos-mcp = "kbos.mcp_server:cli"
+kbos-mcp-server = "kbos.mcp_server:cli_server"
 
 [tool.setuptools.packages.find]
 include = ["kbos*"]
